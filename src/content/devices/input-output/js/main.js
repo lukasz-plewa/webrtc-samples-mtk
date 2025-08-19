@@ -12,6 +12,9 @@ const videoElement = document.querySelector('video');
 const audioInputSelect = document.querySelector('select#audioSource');
 const audioOutputSelect = document.querySelector('select#audioOutput');
 const videoSelect = document.querySelector('select#videoSource');
+const noiseSuppressionCheckbox = document.querySelector('input#noiseSuppression');
+const echoCancellationCheckbox = document.querySelector('input#echoCancellation');
+const autoGainControlCheckbox = document.querySelector('input#autoGainControl');
 const selectors = [audioInputSelect, audioOutputSelect, videoSelect];
 let hasMic = false;
 let hasCamera = false;
@@ -114,10 +117,18 @@ function handleError(error) {
 }
 
 function start() {
+  startInternal(false);
+}
+
+function startConstraints() {
+  startInternal(true);
+}
+
+function startInternal(force) {
   const audioSource = audioInputSelect.value || undefined;
   const videoSource = videoSelect.value || undefined;
   // Don't open the same devices again.
-  if (hasPermission && openMic == audioSource && openCamera == videoSource) {
+  if (!force && hasPermission && openMic == audioSource && openCamera == videoSource) {
     return;
   }
   // Close existng streams.
@@ -129,11 +140,17 @@ function start() {
     openMic = undefined;
   }
   const constraints = {
-    audio: true,
+    audio: {
+      noiseSuppression: noiseSuppressionCheckbox.checked,
+      echoCancellation: echoCancellationCheckbox.checked,
+      autoGainControl: autoGainControlCheckbox.checked
+    },
     video: true
   };
   if (hasMic) {
-    constraints['audio'] = {deviceId: audioSource ? {exact: audioSource} : undefined};
+    constraints['audio']['deviceId'] = {
+      audioSource ? {exact: audioSource} : undefined
+    };
   }
   if (hasCamera) {
     constraints['video'] = {deviceId: videoSource ? {exact: videoSource} : undefined};
@@ -147,6 +164,9 @@ function start() {
 audioInputSelect.onchange = start;
 audioOutputSelect.onchange = changeAudioDestination;
 videoSelect.onchange = start;
+noiseSuppressionCheckbox.onchange = startConstraints;
+echoCancellationCheckbox.onchange = startConstraints;
+autoGainControlCheckbox.onchange = startConstraints;
 navigator.mediaDevices.ondevicechange = getDevices;
 
 getDevices();
