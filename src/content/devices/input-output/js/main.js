@@ -148,9 +148,7 @@ function startInternal(force) {
     video: true
   };
   if (hasMic) {
-    constraints['audio']['deviceId'] = {
-      audioSource ? {exact: audioSource} : undefined
-    };
+    constraints['audio']['deviceId'] = audioSource ? {exact: audioSource} : undefined;
   }
   if (hasCamera) {
     constraints['video'] = {deviceId: videoSource ? {exact: videoSource} : undefined};
