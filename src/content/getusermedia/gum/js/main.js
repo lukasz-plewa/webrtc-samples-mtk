@@ -10,7 +10,16 @@
 // Put variables in global scope to make them available to the browser console.
 const constraints = window.constraints = {
   audio: false,
-  video: true
+  video: {
+    // Request at least 720p. The mtk-mdp driver on genio-1200 produces
+    // malformed frames when capturing low resolutions from hdmi-rx, so we
+    // force a higher capture resolution here.
+    // Use `min` to hard-require 720p (getUserMedia rejects with
+    // OverconstrainedError if the device cannot provide it), and `ideal` to
+    // prefer 1080p when available.
+    width: {min: 1280, ideal: 1920},
+    height: {min: 720, ideal: 1080}
+  }
 };
 
 function handleSuccess(stream) {

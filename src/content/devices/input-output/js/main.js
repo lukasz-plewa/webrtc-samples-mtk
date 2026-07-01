@@ -18,8 +18,7 @@ const autoGainControlCheckbox = document.querySelector('input#autoGainControl');
 const selectors = [audioInputSelect, audioOutputSelect, videoSelect];
 let hasMic = false;
 let hasCamera = false;
-let openMic = undefined;
-let openCamera = undefined;
+let streamStarted = false;
 let hasPermission = false;
 
 audioOutputSelect.disabled = !('sinkId' in HTMLMediaElement.prototype);
@@ -29,7 +28,6 @@ function getDevices() {
 }
 
 function gotDevices(deviceInfos) {
-  console.log('gotDevices', deviceInfos);
   hasMic = false;
   hasCamera = false;
   hasPermission = false;
@@ -99,21 +97,8 @@ function changeAudioDestination() {
   attachSinkId(videoElement, audioDestination);
 }
 
-function gotStream(stream) {
-  window.stream = stream; // make stream available to console
-  videoElement.srcObject = stream;
-  if (stream.getVideoTracks()[0]) {
-    openCamera = stream.getVideoTracks()[0].getSettings().deviceId;
-  }
-  if (stream.getAudioTracks()[0]) {
-    openMic = stream.getAudioTracks()[0].getSettings().deviceId;
-  }
-  // Refresh list in case labels have become available
-  return getDevices();
-}
-
 function handleError(error) {
-  console.log('navigator.MediaDevices.getUserMedia error: ', error.message, error.name);
+  console.error('navigator.MediaDevices.getUserMedia error: ', error.name, error.message, error);
 }
 
 function start() {
@@ -127,44 +112,128 @@ function startConstraints() {
 function startInternal(force) {
   const audioSource = audioInputSelect.value || undefined;
   const videoSource = videoSelect.value || undefined;
-  // Don't open the same devices again.
-  if (!force && hasPermission && openMic == audioSource && openCamera == videoSource) {
+  // The mtk-mdp driver on genio-1200 can open the mdp-capture (hdmi-rx) device
+  // only ONCE per page load. ANY re-open tears down the live capture and the
+  // video track goes to readyState "ended" -- this includes forced re-opens
+  // from the device-selector / checkbox onchange handlers, which fire
+  // spuriously as the device list churns (mdp-capture disappears from
+  // enumerateDevices while open, then reappears). So open exactly once, ever,
+  // and ignore `force`. To change the source or audio-processing options on
+  // this hardware, reload the page.
+  if (streamStarted) {
     return;
   }
-  // Close existng streams.
+  // Close existing streams.
   if (window.stream) {
     window.stream.getTracks().forEach(track => {
       track.stop();
     });
-    openCamera = undefined;
-    openMic = undefined;
   }
-  const constraints = {
-    audio: {
-      noiseSuppression: noiseSuppressionCheckbox.checked,
-      echoCancellation: echoCancellationCheckbox.checked,
-      autoGainControl: autoGainControlCheckbox.checked
-    },
-    video: true
+  // Pin an exact 1080p capture mode. The mtk-mdp/hdmi-rx path on genio-1200
+  // produces malformed frames at low resolutions and black frames when asked
+  // for a resolution range it cannot deliver, so request an exact mode the
+  // driver can produce. Change to 1280x720 if your HDMI source is 720p.
+  const videoConstraints = {
+    width: {exact: 1920},
+    height: {exact: 1080}
+  };
+  if (hasCamera) {
+    videoConstraints.deviceId = videoSource ? {exact: videoSource} : undefined;
+  }
+  const audioConstraints = {
+    noiseSuppression: noiseSuppressionCheckbox.checked,
+    echoCancellation: echoCancellationCheckbox.checked,
+    autoGainControl: autoGainControlCheckbox.checked
   };
   if (hasMic) {
-    constraints['audio']['deviceId'] = audioSource ? {exact: audioSource} : undefined;
+    audioConstraints.deviceId = audioSource ? {exact: audioSource} : undefined;
   }
-  if (hasCamera) {
-    constraints['video'] = {deviceId: videoSource ? {exact: videoSource} : undefined};
+  // Mark started synchronously so the ondevicechange / label-refresh re-entries
+  // return early -- the device is opened exactly once (see the guard comment).
+  streamStarted = true;
+  // Open VIDEO and AUDIO in SEPARATE getUserMedia() calls. On this platform a
+  // combined getUserMedia({audio, video}) fails to deliver media, while the
+  // video-only samples (gum, resolution, record) work. So open video by itself
+  // first -- exactly like those samples -- show it immediately, then open audio
+  // separately and add it to the same stream. Each track is added to one
+  // MediaStream that backs the <video> element.
+  openStream(videoConstraints, audioConstraints);
+}
+
+async function openStream(videoConstraints, audioConstraints) {
+  try {
+    const videoStream = await navigator.mediaDevices.getUserMedia({video: videoConstraints});
+    // Use the getUserMedia() stream DIRECTLY as srcObject, exactly like the
+    // working gum sample. Do NOT create a new MediaStream and move the track
+    // into it: on this platform discarding the original getUserMedia stream
+    // releases the underlying capture (mdp-capture reappears in
+    // enumerateDevices and the video goes black).
+    window.stream = videoStream; // make stream available to console
+    videoElement.srcObject = videoStream;
+    const audioStream = await navigator.mediaDevices.getUserMedia({audio: audioConstraints});
+    // Keep a reference to the audio stream so it is not garbage-collected
+    // (which would release the capture), then add its track to the video
+    // stream so both play from the one <video> element.
+    window.audioStream = audioStream;
+    audioStream.getAudioTracks().forEach(track => videoStream.addTrack(track));
+  } catch (error) {
+    handleError(error);
   }
-  console.log('start', constraints);
-  if (!hasPermission || hasCamera || hasMic) {
-    navigator.mediaDevices.getUserMedia(constraints).then(gotStream).catch(handleError);
+  // Do NOT re-enumerate devices here. On the genio-1200, calling
+  // enumerateDevices() while mdp-capture is open re-probes the V4L2 node and
+  // releases the capture (video goes black; the device reappears in the list).
+  // Permission is already persisted, so the dropdowns were populated by the
+  // initial getDevices() before opening -- no refresh is needed.
+}
+
+// Re-open ONLY the audio track, leaving the mdp-capture video untouched. Video
+// cannot be re-opened on this hardware, but audio is a separate device, so the
+// audio-source dropdown and the noise-suppression / echo-cancellation /
+// auto-gain checkboxes can take effect without disturbing the video. Used
+// instead of a full re-open for all audio-related controls.
+async function changeAudio() {
+  if (!streamStarted || !window.stream) {
+    return;
+  }
+  // Stop and remove the current audio track(s) before opening the new one.
+  window.stream.getAudioTracks().forEach(track => {
+    track.stop();
+    window.stream.removeTrack(track);
+  });
+  const audioSource = audioInputSelect.value || undefined;
+  const audioConstraints = {
+    noiseSuppression: noiseSuppressionCheckbox.checked,
+    echoCancellation: echoCancellationCheckbox.checked,
+    autoGainControl: autoGainControlCheckbox.checked
+  };
+  if (hasMic) {
+    audioConstraints.deviceId = audioSource ? {exact: audioSource} : undefined;
+  }
+  try {
+    const audioStream = await navigator.mediaDevices.getUserMedia({audio: audioConstraints});
+    window.audioStream = audioStream;
+    audioStream.getAudioTracks().forEach(track => window.stream.addTrack(track));
+  } catch (error) {
+    handleError(error);
   }
 }
 
-audioInputSelect.onchange = start;
+// Audio input + processing controls re-open only the audio track (see
+// changeAudio). The video source cannot be switched at runtime on this
+// hardware (single-open mdp-capture) -- reload the page to change it.
+audioInputSelect.onchange = changeAudio;
 audioOutputSelect.onchange = changeAudioDestination;
-videoSelect.onchange = start;
-noiseSuppressionCheckbox.onchange = startConstraints;
-echoCancellationCheckbox.onchange = startConstraints;
-autoGainControlCheckbox.onchange = startConstraints;
-navigator.mediaDevices.ondevicechange = getDevices;
+videoSelect.onchange = startConstraints;
+noiseSuppressionCheckbox.onchange = changeAudio;
+echoCancellationCheckbox.onchange = changeAudio;
+autoGainControlCheckbox.onchange = changeAudio;
+// Only re-enumerate on device changes BEFORE the capture is open. Once
+// mdp-capture is open, enumerateDevices() would re-probe and release it, so
+// ignore devicechange after that (see openStream()).
+navigator.mediaDevices.ondevicechange = () => {
+  if (!streamStarted) {
+    getDevices();
+  }
+};
 
 getDevices();
